@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import String, cast, delete, or_, select, update
+from sqlalchemy import String, cast, delete, null, select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from ..db.base import AsyncSessionLocal
@@ -98,6 +98,8 @@ async def start_trace(event: dict[str, Any] | Any) -> TraceContext:
     native_raw_policy = _cached_native_raw_trace_policy()
     native_raw_in_trace = bool(native_raw_policy["persist_enabled"] and payload.get("native_raw") is not None)
     native_raw_meta_row = redact_payload_snapshot(native_raw_meta) if native_raw_meta else None
+    if native_raw_in_trace and not isinstance(native_raw_meta_row, dict):
+        native_raw_meta_row = {}
     if isinstance(native_raw_meta_row, dict):
         native_raw_meta_row["stored_in_trace"] = native_raw_in_trace
         native_raw_meta_row["retention_days"] = native_raw_policy["retention_days"]
@@ -565,13 +567,13 @@ async def cleanup_event_traces(
 async def _cleanup_native_raw_snapshots_batched(*, cutoff: datetime, batch_size: int) -> int:
     """Expire stored native_raw blobs in small ORM batches.
 
-    Prefers rows whose JSON text still mentions native_raw so we do not pull every
-    historical payload into Python just to no-op.
+    Filters on ``native_raw_meta.stored_in_trace`` (backed by a partial index)
+    instead of casting ``payload_snapshot`` to text, because omitted rows also
+    contain ``"native_raw": "[omitted]"`` and previously forced full scans.
     """
 
     cleared = 0
     last_id = 0
-    snapshot_text = cast(EventTrace.payload_snapshot, String)
     while True:
         async with AsyncSessionLocal() as db:
             rows = (
@@ -581,11 +583,7 @@ async def _cleanup_native_raw_snapshots_batched(*, cutoff: datetime, batch_size:
                         .where(
                             EventTrace.id > last_id,
                             EventTrace.started_at < cutoff,
-                            EventTrace.payload_snapshot.is_not(None),
-                            or_(
-                                snapshot_text.like('%"native_raw"%'),
-                                snapshot_text.like("%'native_raw'%"),
-                            ),
+                            EventTrace.native_raw_meta["stored_in_trace"].as_boolean().is_(True),
                         )
                         .order_by(EventTrace.id.asc())
                         .limit(batch_size)
@@ -614,7 +612,11 @@ async def _cleanup_native_raw_snapshots_batched(*, cutoff: datetime, batch_size:
 
 
 async def _cleanup_payload_snapshots_batched(*, cutoff: datetime, batch_size: int) -> int:
-    """Null out expired payload snapshots by id batches (no full-table ORM load)."""
+    """Null out expired payload snapshots by id batches (no full-table ORM load).
+
+    Uses SQL ``NULL`` (not JSON ``'null'``) and ignores legacy JSON ``'null'``
+    literals so already-cleared rows are never re-updated on subsequent runs.
+    """
 
     cleared = 0
     last_id = 0
@@ -627,6 +629,7 @@ async def _cleanup_payload_snapshots_batched(*, cutoff: datetime, batch_size: in
                         EventTrace.id > last_id,
                         EventTrace.started_at < cutoff,
                         EventTrace.payload_snapshot.is_not(None),
+                        cast(EventTrace.payload_snapshot, String) != "null",
                     )
                     .order_by(EventTrace.id.asc())
                     .limit(batch_size)
@@ -637,7 +640,7 @@ async def _cleanup_payload_snapshots_batched(*, cutoff: datetime, batch_size: in
             result = await db.execute(
                 update(EventTrace)
                 .where(EventTrace.id.in_(list(ids)))
-                .values(payload_snapshot=None)
+                .values(payload_snapshot=null())
             )
             await db.commit()
             cleared += int(result.rowcount or 0)
