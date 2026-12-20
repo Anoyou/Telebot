@@ -330,8 +330,8 @@ def rekey_database(
 
     try:
         with engine.begin() as conn:
-            for field in SCALAR_FIELDS:
-                _rekey_scalar_field(conn, metadata, result, field, old=old, new=new, dry_run=dry_run)
+            for scalar_field in SCALAR_FIELDS:
+                _rekey_scalar_field(conn, metadata, result, scalar_field, old=old, new=new, dry_run=dry_run)
             _rekey_system_settings(conn, metadata, result, old=old, new=new, dry_run=dry_run)
             _rekey_plugin_json_configs(conn, metadata, result, old=old, new=new, dry_run=dry_run)
             if result.failures and raise_on_failure:
