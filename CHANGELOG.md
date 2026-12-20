@@ -25,6 +25,12 @@
 
 ## [Unreleased]
 
+## [0.120.0-beta.6] - 2026-12-21 · patch（补丁预发布） · 修复 event_trace 清理死循环与全表扫描导致的磁盘高频读写
+
+### 修复
+
+- 修复事件追踪清理任务导致的磁盘高频读写（合并 #146）：`payload_snapshot` 清理改用 SQL `NULL` 并跳过存量 JSON `'null'`，终结每小时重复 `UPDATE` 全表；`native_raw` 清理改为按 `native_raw_meta.stored_in_trace` 过滤，不再因 `"[omitted]"` 触发全表扫描。新增迁移 `0067`，为 `event_trace.started_at` 及两个清理条件建索引（不做存量回填，升级不产生大量写入）。
+
 ## [0.120.0-beta.5] - 2026-11-09 · patch（补丁预发布） · CI 增量验证与 Agent 思考显示修复
 
 ### 修复
