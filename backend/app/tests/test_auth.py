@@ -102,8 +102,8 @@ def test_verify_totp_step_returns_matched_step():
     base = now // 30
 
     assert auth_service.verify_totp_step(secret, totp.at(now)) == base
-    assert auth_service.verify_totp_step(secret, totp.at(now, -1)) == base - 1
-    assert auth_service.verify_totp_step(secret, totp.at(now, 1)) == base + 1
+    assert auth_service.verify_totp_step(secret, totp.at(now, counter_offset=-1)) == base - 1
+    assert auth_service.verify_totp_step(secret, totp.at(now, counter_offset=1)) == base + 1
     assert auth_service.verify_totp_step(secret, "000000") is None
     assert auth_service.verify_totp_step("", totp.at(now)) is None
     assert auth_service.verify_totp_step(secret, "") is None

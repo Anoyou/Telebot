@@ -121,7 +121,7 @@ def verify_totp_step(secret: str, code: str) -> int | None:
         now_ts = int(time.time())
         base_step = int(now_ts // totp.interval)
         for offset in (-1, 0, 1):
-            if pyotp.utils.strings_equal(code_norm, totp.at(now_ts, offset)):
+            if pyotp.utils.strings_equal(code_norm, totp.at(now_ts, counter_offset=offset)):
                 return base_step + offset
     except Exception:
         return None
