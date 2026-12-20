@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.db.models.log import EventSpan, EventTrace, RuntimeLog
+from app.db.models.log import EventSpan, EventTrace, PluginRuntimeStatus, RuntimeLog
 from app.services import event_trace
 
 
@@ -15,9 +15,11 @@ from app.services import event_trace
 async def _trace_writer_isolation():
     await event_trace.stop_trace_writer()
     event_trace._NATIVE_RAW_TRACE_POLICY_CACHE = dict(event_trace._NATIVE_RAW_TRACE_POLICY_DEFAULTS)
+    event_trace._PLUGIN_RUNTIME_STATUS_CACHE.clear()
     yield
     await event_trace.stop_trace_writer()
     event_trace._NATIVE_RAW_TRACE_POLICY_CACHE = dict(event_trace._NATIVE_RAW_TRACE_POLICY_DEFAULTS)
+    event_trace._PLUGIN_RUNTIME_STATUS_CACHE.clear()
 
 
 @pytest.mark.asyncio
@@ -699,3 +701,152 @@ def test_estimate_cleanup_candidate_memory_scales_with_rows() -> None:
     large = event_trace.estimate_cleanup_candidate_memory(130_000)
     assert small < 2 * 1024 * 1024
     assert large > 200 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_cleanup_payload_snapshots_writes_sql_null_and_skips_legacy_json_null(monkeypatch) -> None:
+    """清理必须写入 SQL NULL，且跳过存量 JSON 'null'，避免每小时死循环全表 UPDATE。"""
+
+    from datetime import timedelta
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE account (id BIGINT PRIMARY KEY)"))
+        await connection.run_sync(EventTrace.__table__.create)
+        old_ts = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+        await connection.execute(
+            text(
+                "INSERT INTO event_trace (id, trace_id, event_type, status, started_at, payload_snapshot) "
+                "VALUES "
+                "(1, 'evt_real_payload', 'message', 'ok', :ts, '{\"message\": {\"text\": \"hi\"}}'), "
+                "(2, 'evt_legacy_json_null', 'message', 'ok', :ts, 'null'), "
+                "(3, 'evt_sql_null', 'message', 'ok', :ts, NULL)"
+            ),
+            {"ts": old_ts},
+        )
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(event_trace, "AsyncSessionLocal", session_factory)
+
+    try:
+        cutoff = datetime.now(UTC) - timedelta(days=7)
+        first_cleared = await event_trace._cleanup_payload_snapshots_batched(cutoff=cutoff, batch_size=10)
+        second_cleared = await event_trace._cleanup_payload_snapshots_batched(cutoff=cutoff, batch_size=10)
+        async with engine.connect() as connection:
+            rows = (
+                await connection.execute(
+                    text("SELECT id, payload_snapshot IS NULL AS is_sql_null FROM event_trace ORDER BY id")
+                )
+            ).all()
+    finally:
+        await engine.dispose()
+
+    assert first_cleared == 1
+    assert second_cleared == 0
+    assert rows == [(1, 1), (2, 0), (3, 1)]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_native_raw_only_scans_stored_in_trace_rows(monkeypatch) -> None:
+    """未落盘 native_raw（含 '[omitted]'）的记录不得被 native_raw 清理扫描或更新。"""
+
+    from datetime import timedelta
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE account (id BIGINT PRIMARY KEY)"))
+        await connection.run_sync(EventTrace.__table__.create)
+        old_ts = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+        await connection.execute(
+            text(
+                "INSERT INTO event_trace (id, trace_id, event_type, status, started_at, payload_snapshot, native_raw_meta) "
+                "VALUES "
+                "(1, 'evt_omitted', 'message', 'ok', :ts, '{\"native_raw\": \"[omitted]\"}', '{\"stored_in_trace\": false}'), "
+                "(2, 'evt_no_meta', 'message', 'ok', :ts, '{\"native_raw\": \"[omitted]\"}', NULL), "
+                "(3, 'evt_stored', 'message', 'ok', :ts, '{\"native_raw\": {\"secret\": 1}}', '{\"stored_in_trace\": true}')"
+            ),
+            {"ts": old_ts},
+        )
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(event_trace, "AsyncSessionLocal", session_factory)
+
+    try:
+        cutoff = datetime.now(UTC) - timedelta(days=1)
+        first_cleared = await event_trace._cleanup_native_raw_snapshots_batched(cutoff=cutoff, batch_size=10)
+        second_cleared = await event_trace._cleanup_native_raw_snapshots_batched(cutoff=cutoff, batch_size=10)
+        async with engine.connect() as connection:
+            stored_row = (
+                await connection.execute(
+                    text("SELECT payload_snapshot, native_raw_meta FROM event_trace WHERE id = 3")
+                )
+            ).one()
+    finally:
+        await engine.dispose()
+
+    assert first_cleared == 1
+    assert second_cleared == 0
+    assert '"[expired]"' in stored_row[0]
+    assert '"stored_in_trace": false' in stored_row[1]
+
+
+@pytest.mark.asyncio
+async def test_update_plugin_runtime_status_throttles_unchanged_healthy_updates(monkeypatch) -> None:
+    """稳态下重复的 ok 状态更新应被节流，状态变化或报错应立即落库。"""
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE account (id BIGINT PRIMARY KEY)"))
+        await connection.run_sync(PluginRuntimeStatus.__table__.create)
+        await connection.execute(
+            text(
+                "INSERT INTO plugin_runtime_status (id, account_id, plugin_key, enabled, load_status) "
+                "VALUES (1, 1, 'demo', 1, 'active')"
+            )
+        )
+
+    commits = {"count": 0}
+    raw_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    def _counting_factory():
+        session = raw_factory()
+        orig_commit = session.commit
+
+        async def _commit():
+            result = await orig_commit()
+            commits["count"] += 1
+            return result
+
+        session.commit = _commit  # type: ignore[method-assign]
+        return session
+
+    monkeypatch.setattr(event_trace, "AsyncSessionLocal", _counting_factory)
+
+    try:
+        await event_trace.update_plugin_runtime_status(
+            account_id=1,
+            plugin_key="demo",
+            enabled=True,
+            load_status="active",
+            last_invocation_status="ok",
+            last_trace_id="evt_1",
+        )
+        # Same healthy status within throttle window -> skipped
+        await event_trace.update_plugin_runtime_status(
+            account_id=1,
+            plugin_key="demo",
+            last_invocation_status="ok",
+            last_trace_id="evt_2",
+        )
+        assert commits["count"] == 1
+
+        # Error status -> written immediately
+        await event_trace.update_plugin_runtime_status(
+            account_id=1,
+            plugin_key="demo",
+            last_invocation_status="failed",
+            last_trace_id="evt_3",
+        )
+        assert commits["count"] == 2
+    finally:
+        await engine.dispose()

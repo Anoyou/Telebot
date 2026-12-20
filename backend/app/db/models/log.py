@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -121,15 +122,28 @@ class EventTrace(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    raw_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    payload_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    native_raw_meta: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    raw_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    payload_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    native_raw_meta: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
     __table_args__ = (
         Index("ix_event_trace_account_started", "account_id", "started_at"),
         Index("ix_event_trace_account_chat_message", "account_id", "chat_id", "message_id"),
         Index("ix_event_trace_account_update", "account_id", "update_id"),
         Index("ix_event_trace_status_started", "status", "started_at"),
+        Index("ix_event_trace_started_at", "started_at"),
+        Index(
+            "ix_event_trace_payload_active_started",
+            "started_at",
+            postgresql_where=text("payload_snapshot IS NOT NULL AND CAST(payload_snapshot AS VARCHAR) != 'null'"),
+            sqlite_where=text("payload_snapshot IS NOT NULL AND CAST(payload_snapshot AS VARCHAR) != 'null'"),
+        ),
+        Index(
+            "ix_event_trace_native_raw_stored_started",
+            "started_at",
+            postgresql_where=text("CAST((native_raw_meta ->> 'stored_in_trace') AS BOOLEAN) IS true"),
+            sqlite_where=text("CAST(JSON_EXTRACT(native_raw_meta, '$.\"stored_in_trace\"') AS BOOLEAN) IS 1"),
+        ),
     )
 
 
@@ -151,7 +165,7 @@ class EventSpan(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ok")
     reason_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    detail: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    detail: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -183,7 +197,7 @@ class EventAction(Base):
     inline_result_count: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    detail: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    detail: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import String, cast, delete, or_, select, update
+from sqlalchemy import String, cast, delete, null, select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from ..db.base import AsyncSessionLocal
@@ -42,6 +42,7 @@ TRACE_PARENT_VISIBILITY_POLL_SECONDS = 0.05
 TRACE_PARENT_VISIBILITY_MAX_POLL_SECONDS = 0.2
 TRACE_CLEANUP_BATCH_SIZE = 200
 TRACE_CLEANUP_ID_BATCH_SIZE = 500
+PLUGIN_RUNTIME_STATUS_WRITE_INTERVAL_SECONDS = 60.0
 
 TRACE_STATUS_RUNNING = "running"
 TRACE_STATUS_OK = "ok"
@@ -73,6 +74,7 @@ _TRACE_WRITE_TASK: asyncio.Task[None] | None = None
 _TRACE_WRITE_DROPPED = 0
 _NATIVE_RAW_TRACE_POLICY_DEFAULTS = {"persist_enabled": False, "retention_days": 1}
 _NATIVE_RAW_TRACE_POLICY_CACHE: dict[str, Any] = dict(_NATIVE_RAW_TRACE_POLICY_DEFAULTS)
+_PLUGIN_RUNTIME_STATUS_CACHE: dict[tuple[int | None, str], tuple[float, dict[str, Any]]] = {}
 
 
 async def start_trace(event: dict[str, Any] | Any) -> TraceContext:
@@ -98,6 +100,8 @@ async def start_trace(event: dict[str, Any] | Any) -> TraceContext:
     native_raw_policy = _cached_native_raw_trace_policy()
     native_raw_in_trace = bool(native_raw_policy["persist_enabled"] and payload.get("native_raw") is not None)
     native_raw_meta_row = redact_payload_snapshot(native_raw_meta) if native_raw_meta else None
+    if native_raw_in_trace and not isinstance(native_raw_meta_row, dict):
+        native_raw_meta_row = {}
     if isinstance(native_raw_meta_row, dict):
         native_raw_meta_row["stored_in_trace"] = native_raw_in_trace
         native_raw_meta_row["retention_days"] = native_raw_policy["retention_days"]
@@ -350,11 +354,43 @@ async def update_plugin_runtime_status(
     last_invocation_status: str | None = None,
     last_trace_id: str | None = None,
 ) -> None:
-    """Best-effort upsert for plugin diagnostics."""
+    """Best-effort upsert for plugin diagnostics with write throttling."""
 
     key = str(plugin_key or "").strip()
     if not key:
         return
+    normalized_load_error = redact_text(str(last_load_error)) if last_load_error is not None else None
+    clear_load_error = (
+        normalized_load_error is None
+        and load_status is not None
+        and str(load_status).lower() in {"active", "loaded", "ok"}
+    )
+    cache_key = (account_id, key)
+    now_mono = time.monotonic()
+    cached = _PLUGIN_RUNTIME_STATUS_CACHE.get(cache_key)
+    is_error_update = normalized_load_error is not None or (
+        last_invocation_status is not None
+        and str(last_invocation_status).lower() not in {"ok", "skipped", "success"}
+    )
+    if cached is not None and not is_error_update:
+        last_written_at, cached_state = cached
+        if now_mono - last_written_at < PLUGIN_RUNTIME_STATUS_WRITE_INTERVAL_SECONDS:
+            unchanged = True
+            if enabled is not None and cached_state.get("enabled") != bool(enabled):
+                unchanged = False
+            if installed_version is not None and cached_state.get("installed_version") != installed_version:
+                unchanged = False
+            if load_status is not None and cached_state.get("load_status") != load_status:
+                unchanged = False
+            if clear_load_error and cached_state.get("last_load_error") is not None:
+                unchanged = False
+            if (
+                last_invocation_status is not None
+                and cached_state.get("last_invocation_status") != last_invocation_status
+            ):
+                unchanged = False
+            if unchanged:
+                return
     try:
         async with AsyncSessionLocal() as db:
             row = (
@@ -380,16 +416,24 @@ async def update_plugin_runtime_status(
                 row.installed_version = installed_version
             if load_status is not None:
                 row.load_status = load_status
-            if last_load_error is not None:
-                row.last_load_error = redact_text(str(last_load_error))
-            elif load_status is not None and str(load_status).lower() in {"active", "loaded", "ok"}:
+            if normalized_load_error is not None:
+                row.last_load_error = normalized_load_error
+            elif clear_load_error:
                 row.last_load_error = None
             if last_invocation_status is not None:
                 row.last_invocation_status = last_invocation_status
                 row.last_invoked_at = datetime.now(UTC)
             if last_trace_id is not None:
                 row.last_trace_id = last_trace_id
+            committed_state = {
+                "enabled": row.enabled,
+                "installed_version": row.installed_version,
+                "load_status": row.load_status,
+                "last_load_error": row.last_load_error,
+                "last_invocation_status": row.last_invocation_status,
+            }
             await db.commit()
+            _PLUGIN_RUNTIME_STATUS_CACHE[cache_key] = (now_mono, committed_state)
     except Exception:  # noqa: BLE001
         log.debug("plugin runtime status update failed plugin=%s account=%s", key, account_id, exc_info=True)
 
@@ -465,13 +509,13 @@ async def cleanup_event_traces(
 async def _cleanup_native_raw_snapshots_batched(*, cutoff: datetime, batch_size: int) -> int:
     """Expire stored native_raw blobs in small ORM batches.
 
-    Prefers rows whose JSON text still mentions native_raw so we do not pull every
-    historical payload into Python just to no-op.
+    Filters on ``native_raw_meta.stored_in_trace`` (backed by a partial index)
+    instead of casting ``payload_snapshot`` to text, because omitted rows also
+    contain ``"native_raw": "[omitted]"`` and previously forced full scans.
     """
 
     cleared = 0
     last_id = 0
-    snapshot_text = cast(EventTrace.payload_snapshot, String)
     while True:
         async with AsyncSessionLocal() as db:
             rows = (
@@ -481,11 +525,7 @@ async def _cleanup_native_raw_snapshots_batched(*, cutoff: datetime, batch_size:
                         .where(
                             EventTrace.id > last_id,
                             EventTrace.started_at < cutoff,
-                            EventTrace.payload_snapshot.is_not(None),
-                            or_(
-                                snapshot_text.like('%"native_raw"%'),
-                                snapshot_text.like("%'native_raw'%"),
-                            ),
+                            EventTrace.native_raw_meta["stored_in_trace"].as_boolean().is_(True),
                         )
                         .order_by(EventTrace.id.asc())
                         .limit(batch_size)
@@ -514,7 +554,11 @@ async def _cleanup_native_raw_snapshots_batched(*, cutoff: datetime, batch_size:
 
 
 async def _cleanup_payload_snapshots_batched(*, cutoff: datetime, batch_size: int) -> int:
-    """Null out expired payload snapshots by id batches (no full-table ORM load)."""
+    """Null out expired payload snapshots by id batches (no full-table ORM load).
+
+    Uses SQL ``NULL`` (not JSON ``'null'``) and ignores legacy JSON ``'null'``
+    literals so already-cleared rows are never re-updated on subsequent runs.
+    """
 
     cleared = 0
     last_id = 0
@@ -527,6 +571,7 @@ async def _cleanup_payload_snapshots_batched(*, cutoff: datetime, batch_size: in
                         EventTrace.id > last_id,
                         EventTrace.started_at < cutoff,
                         EventTrace.payload_snapshot.is_not(None),
+                        cast(EventTrace.payload_snapshot, String) != "null",
                     )
                     .order_by(EventTrace.id.asc())
                     .limit(batch_size)
@@ -537,7 +582,7 @@ async def _cleanup_payload_snapshots_batched(*, cutoff: datetime, batch_size: in
             result = await db.execute(
                 update(EventTrace)
                 .where(EventTrace.id.in_(list(ids)))
-                .values(payload_snapshot=None)
+                .values(payload_snapshot=null())
             )
             await db.commit()
             cleared += int(result.rowcount or 0)
