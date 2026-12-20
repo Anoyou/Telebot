@@ -16,10 +16,12 @@ async def _trace_writer_isolation():
     await event_trace.stop_trace_writer()
     event_trace._NATIVE_RAW_TRACE_POLICY_CACHE = dict(event_trace._NATIVE_RAW_TRACE_POLICY_DEFAULTS)
     event_trace._PLUGIN_RUNTIME_STATUS_CACHE.clear()
+    event_trace._PLUGIN_RUNTIME_STATUS_IN_FLIGHT.clear()
     yield
     await event_trace.stop_trace_writer()
     event_trace._NATIVE_RAW_TRACE_POLICY_CACHE = dict(event_trace._NATIVE_RAW_TRACE_POLICY_DEFAULTS)
     event_trace._PLUGIN_RUNTIME_STATUS_CACHE.clear()
+    event_trace._PLUGIN_RUNTIME_STATUS_IN_FLIGHT.clear()
 
 
 @pytest.mark.asyncio
@@ -848,5 +850,78 @@ async def test_update_plugin_runtime_status_throttles_unchanged_healthy_updates(
             last_trace_id="evt_3",
         )
         assert commits["count"] == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_update_plugin_runtime_status_coalesces_concurrent_burst(monkeypatch) -> None:
+    """节流窗口过期瞬间并发进入的多次 ok 更新应只写入一次，避免惊群。"""
+
+    import asyncio
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE account (id BIGINT PRIMARY KEY)"))
+        await connection.run_sync(PluginRuntimeStatus.__table__.create)
+        await connection.execute(
+            text(
+                "INSERT INTO plugin_runtime_status (id, account_id, plugin_key, enabled, load_status) "
+                "VALUES (1, 1, 'demo', 1, 'active')"
+            )
+        )
+
+    commits = {"count": 0}
+    raw_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    def _counting_factory():
+        session = raw_factory()
+        orig_commit = session.commit
+
+        async def _commit():
+            await asyncio.sleep(0.02)
+            result = await orig_commit()
+            commits["count"] += 1
+            return result
+
+        session.commit = _commit  # type: ignore[method-assign]
+        return session
+
+    monkeypatch.setattr(event_trace, "AsyncSessionLocal", _counting_factory)
+
+    try:
+        # Cold cache burst: 5 concurrent healthy invocations
+        await asyncio.gather(
+            *[
+                event_trace.update_plugin_runtime_status(
+                    account_id=1,
+                    plugin_key="demo",
+                    last_invocation_status="ok",
+                    last_trace_id=f"evt_cold_{i}",
+                )
+                for i in range(5)
+            ]
+        )
+        assert commits["count"] == 1
+
+        # Expired cache burst: 5 concurrent healthy invocations
+        old_ts, state = event_trace._PLUGIN_RUNTIME_STATUS_CACHE[(1, "demo")]
+        event_trace._PLUGIN_RUNTIME_STATUS_CACHE[(1, "demo")] = (
+            old_ts - event_trace.PLUGIN_RUNTIME_STATUS_WRITE_INTERVAL_SECONDS - 1.0,
+            state,
+        )
+        await asyncio.gather(
+            *[
+                event_trace.update_plugin_runtime_status(
+                    account_id=1,
+                    plugin_key="demo",
+                    last_invocation_status="ok",
+                    last_trace_id=f"evt_exp_{i}",
+                )
+                for i in range(5)
+            ]
+        )
+        assert commits["count"] == 2
+        assert (1, "demo") not in event_trace._PLUGIN_RUNTIME_STATUS_IN_FLIGHT
     finally:
         await engine.dispose()

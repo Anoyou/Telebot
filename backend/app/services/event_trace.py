@@ -75,6 +75,7 @@ _TRACE_WRITE_DROPPED = 0
 _NATIVE_RAW_TRACE_POLICY_DEFAULTS = {"persist_enabled": False, "retention_days": 1}
 _NATIVE_RAW_TRACE_POLICY_CACHE: dict[str, Any] = dict(_NATIVE_RAW_TRACE_POLICY_DEFAULTS)
 _PLUGIN_RUNTIME_STATUS_CACHE: dict[tuple[int | None, str], tuple[float, dict[str, Any]]] = {}
+_PLUGIN_RUNTIME_STATUS_IN_FLIGHT: set[tuple[int | None, str]] = set()
 
 
 async def start_trace(event: dict[str, Any] | Any) -> TraceContext:
@@ -372,9 +373,10 @@ async def update_plugin_runtime_status(
         last_invocation_status is not None
         and str(last_invocation_status).lower() not in {"ok", "skipped", "success"}
     )
-    if cached is not None and not is_error_update:
-        last_written_at, cached_state = cached
-        if now_mono - last_written_at < PLUGIN_RUNTIME_STATUS_WRITE_INTERVAL_SECONDS:
+    if not is_error_update:
+        unchanged = cached is None
+        if cached is not None:
+            last_written_at, cached_state = cached
             unchanged = True
             if enabled is not None and cached_state.get("enabled") != bool(enabled):
                 unchanged = False
@@ -389,8 +391,14 @@ async def update_plugin_runtime_status(
                 and cached_state.get("last_invocation_status") != last_invocation_status
             ):
                 unchanged = False
-            if unchanged:
+            if unchanged and now_mono - last_written_at < PLUGIN_RUNTIME_STATUS_WRITE_INTERVAL_SECONDS:
                 return
+        if unchanged and cache_key in _PLUGIN_RUNTIME_STATUS_IN_FLIGHT:
+            return
+    claimed_in_flight = False
+    if not is_error_update and cache_key not in _PLUGIN_RUNTIME_STATUS_IN_FLIGHT:
+        _PLUGIN_RUNTIME_STATUS_IN_FLIGHT.add(cache_key)
+        claimed_in_flight = True
     try:
         async with AsyncSessionLocal() as db:
             row = (
@@ -433,9 +441,12 @@ async def update_plugin_runtime_status(
                 "last_invocation_status": row.last_invocation_status,
             }
             await db.commit()
-            _PLUGIN_RUNTIME_STATUS_CACHE[cache_key] = (now_mono, committed_state)
+            _PLUGIN_RUNTIME_STATUS_CACHE[cache_key] = (time.monotonic(), committed_state)
     except Exception:  # noqa: BLE001
         log.debug("plugin runtime status update failed plugin=%s account=%s", key, account_id, exc_info=True)
+    finally:
+        if claimed_in_flight:
+            _PLUGIN_RUNTIME_STATUS_IN_FLIGHT.discard(cache_key)
 
 
 async def cleanup_event_traces(
