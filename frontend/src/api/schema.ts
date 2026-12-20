@@ -6767,7 +6767,10 @@ export interface components {
              * @default false
              */
             confirm_chat_id_conflicts: boolean;
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /**
              * Preview Signature
@@ -6787,12 +6790,18 @@ export interface components {
              * @default false
              */
             confirm_chat_id_conflicts: boolean;
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_import_config_api_system_import_config_post */
         Body_import_config_api_system_import_config_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /**
              * Preview Signature
@@ -6802,12 +6811,18 @@ export interface components {
         };
         /** Body_preview_import_config_api_system_import_config_preview_post */
         Body_preview_import_config_api_system_import_config_preview_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_upload_plugin_package_api_plugins_install_upload_post */
         Body_upload_plugin_package_api_plugins_install_upload_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /** Signature */
             signature?: string | null;
