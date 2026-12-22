@@ -25,6 +25,43 @@
 
 ## [Unreleased]
 
+## [0.120.0] - 2026-12-23 · minor（次版本正式版） · 插件平台化、Agent Skills 与 iOS 原生客户端正式发布
+
+### 新增
+
+- **插件市场**：内置官方源，可添加自定义 https 来源（官方 / 社区 / 未审核信任等级，条目取较低等级）；支持搜索、带数量的分类标签、详情页（完整简介、怎么用、权限大白话、兼容性、主页与许可证）、稳定 / 测试通道、安装 / 更新 / 固定版本、并发批量更新、官方源自动更新（默认关闭）与健康窗口自动回滚。
+- **插件平台化（Plugin API 1.0）**：通用回调路由 `own_buttons`（`cb1.<token>`）、统一 MessageOps、`ctx.host.read`、Bot API / AI 受控透传；消息管线三阶段中间件 inbound / outbound / delivered；声明式 UI 控件契约与 `ui.cards` 原生卡片、`x-secret-list`；插件自带页面与菜单（沙箱 iframe）、钩子只读 storage；`payment_sources` 转账通知解析下沉；能力注册表与 Plugin API 版本探测。
+- **Agent Skills**：按 SKILL.md 规范安装与管理（GitHub 仓库 / zip / 上传 / 粘贴），系统 Agent 与插件分别启停，可查看与编辑技能文件。
+- **LLM 多 Key 密钥池**：同一 Provider 可挂多把 Key，按 `order` / `rotate` / `least_used` 选钥，每把 Key 独立优先级、出口代理与每日请求 / Token 上限；Key 级冷却与 prompt cache 亲和；接入模型元数据与 Magpie 网关。
+- **AI 回复 inline 代发与回答排版**：`普通` / `inline 代发` 两种回复方式、引用 → 分割线 → 回答 → 分割线 → 署名的排版模板、分段流式输出；「Bot 在群里时由 Bot 回复」开关；AI 回复设置集中到 Web「AI › 回复排版与发送」。
+- **iOS 原生客户端（0.38.1）**：独立 iOS 工程与 APNs 推送，覆盖账号、插件、指令任务、AI 助手、日志诊断、资金台账、Webhook 等入口；Face ID、隐私遮盖、全局搜索、iPad 双栏、可定制首页与 Dock。
+- **`/ai` 指令上下文**：`ai_context_messages` 可选携带最近 N 条聊天历史。
+- **应用自动检查更新**：只检查并提示，不自动 pull / restart。
+- 插件可只读查询当前账号聊天已读状态（`chat.read_state@1`）；资金类插件详情新增只读卡片。
+
+### 改进
+
+- **Web 信息架构**：侧栏分三组、账号入口、手机底栏与设置分页重排；运行树按账号口径计算、按插件真实声明归类。
+- **服务器参数重构**：每个参数提供中文名 + 英文原名 + 说明，「全部服务器参数」一览可搜索；iOS 服务器参数页重做。
+- 任务排队信息与排队消息「停止并替换」；System Agent 协作式关闭，根治 `database is locked`。
+- Rich 表格默认带边框 + 隔行着色，接入 Bot API 10.3 紧凑表格（`is_compact`）。
+- LLM 用量新增 prompt cache 读写 Token 观测；转账通知判定开关（默认关闭）与新旧解析双跑对照。
+- 发版与 CI 提速：Beta 增量测试选择、浏览器三设备并行、依赖缓存、双架构镜像原生并行构建。
+
+### 修复
+
+- 修复交互 Bot 开启 inline 模式后被 @ 一直转圈；`,ai` inline 代发的富文本排版错乱。
+- 修复事件追踪清理任务死循环与全表扫描导致的磁盘高频读写（合并 #146，迁移 `0067`）。
+- 修复交互 Bot 直接订阅 Event Bus 被交互规则群范围挡住；访客回复支持插件回调按钮。
+- 修复 Agent 思考内容在流式输出后消失；推理模型思考过程不再当答案。
+- 修复单插件重载让同账号其他插件静默失效；Bot 渠道密钥回填命中不相关待确认 Action。
+- 适配新版依赖：PyOTP `TOTP.at(counter_offset=...)` 关键字参数、FastAPI 文件上传字段 `format: binary` 的 OpenAPI 快照。
+
+### 验证
+
+- `Beta` 0.120.0-beta.6 的 CI、iOS、iOS 未签名 IPA 工作流全部通过；后端全量 pytest 4794 passed（本机 8 个受 macOS bash 限制的用例在 Linux CI 通过）。
+- 本次正式发布沿用同一份代码，仅变更版本号与 `CHANGELOG.md`。
+
 ## [0.120.0-beta.6] - 2026-12-21 · patch（补丁预发布） · 修复 event_trace 清理死循环与全表扫描导致的磁盘高频读写
 
 ### 修复
